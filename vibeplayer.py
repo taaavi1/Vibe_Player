@@ -745,12 +745,14 @@ class Settings:
 
     def my_folders(self) -> list[Path]:
         try:
-            return sorted((d for d in self.library_dir.iterdir()
-                           if d.is_dir() and d.name != "Screenshots"
-                           and not d.name.startswith(".")),
-                          key=lambda d: d.name.lower())
+            found = sorted((d for d in self.library_dir.iterdir()
+                            if d.is_dir() and d.name != "Screenshots"
+                            and not d.name.startswith(".")),
+                           key=lambda d: d.name.lower())
         except OSError:
             return []
+        order = {s: i for i, s in enumerate(self.data.get("folder_order", []))}
+        return sorted(found, key=lambda d: order.get(str(d), len(order)))   # stable: new ones stay A-Z
 
     def moved(self, old: str, new: str):
         for key in ("exports", "recent", "hidden"):
@@ -1663,6 +1665,7 @@ class VideoCard(QWidget):
 
 
 MIME_FILES = "application/x-vibe-files"
+MIME_FOLDER = "application/x-vibe-folder"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 COLORS = {"None": "", "Orange": "#ff7a1a", "Red": "#ef4d4d", "Yellow": "#f2c14e",
           "Green": "#4cc38a", "Blue": "#4d9bef", "Purple": "#a77bf3", "Pink": "#f27ab5"}
@@ -1673,10 +1676,13 @@ class FolderHead(QWidget):
     toggled = pyqtSignal()
     menuRequested = pyqtSignal(QPoint)
     dropped = pyqtSignal(list)
+    reordered = pyqtSignal(str)          # another folder heading was dropped here (its path)
 
     def __init__(self, name, count, color, closed):
         super().__init__()
         self.name, self.count, self.color, self.closed = name, count, color, closed
+        self.path = ""                   # set when the heading can be dragged to reorder
+        self._press, self._dragged = None, False
         self._over = False
         self.setFixedHeight(46)
         self.setAcceptDrops(True)
@@ -1709,15 +1715,34 @@ class FolderHead(QWidget):
             p.drawLine(QPointF(x - 6, y - 3), QPointF(x, y + 3))
             p.drawLine(QPointF(x, y + 3), QPointF(x + 6, y - 3))
 
+    def mousePressEvent(self, e):
+        self._dragged = False
+        self._press = e.position() if e.button() == Qt.MouseButton.LeftButton else None
+
+    def mouseMoveEvent(self, e):
+        if (self._press is None or not self.path
+                or (e.position() - self._press).manhattanLength() < QApplication.startDragDistance()):
+            return
+        self._press, self._dragged = None, True
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(MIME_FOLDER, self.path.encode("utf-8"))
+        drag.setMimeData(mime)
+        pm = self.grab()
+        drag.setPixmap(pm.scaledToWidth(min(pm.width(), 420), Qt.TransformationMode.SmoothTransformation))
+        drag.setHotSpot(QPoint(24, pm.height() // 2))
+        drag.exec(Qt.DropAction.MoveAction)
+
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
+        if e.button() == Qt.MouseButton.LeftButton and not self._dragged:
             self.toggled.emit()
+        self._press = None
 
     def contextMenuEvent(self, e):
         self.menuRequested.emit(e.globalPos())
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasFormat(MIME_FILES):
+        if e.mimeData().hasFormat(MIME_FILES) or e.mimeData().hasFormat(MIME_FOLDER):
             self._over = True
             self.update()
             e.acceptProposedAction()
@@ -1728,6 +1753,10 @@ class FolderHead(QWidget):
 
     def dropEvent(self, e):
         self.dragLeaveEvent(e)
+        if e.mimeData().hasFormat(MIME_FOLDER):
+            e.acceptProposedAction()
+            self.reordered.emit(bytes(e.mimeData().data(MIME_FOLDER)).decode("utf-8"))
+            return
         files = bytes(e.mimeData().data(MIME_FILES)).decode("utf-8").split("\n")
         e.acceptProposedAction()
         self.dropped.emit(files)
@@ -2560,8 +2589,7 @@ class HomePage(QWidget):
 
         groups = []                              # (heading, tooltip, files)
         if self.tab == "folders":
-            for d in sorted(map(Path, self.settings.data.get("folders", [])),
-                            key=lambda d: d.name.lower()):
+            for d in map(Path, self.settings.data.get("folders", [])):
                 groups.append((d.name or str(d), str(d), [p for p in paths if p.parent == d]))
         elif mine:
             groups = [(d.name, str(d), [p for p in paths if p.parent == d]) for d in mine]
@@ -2570,11 +2598,14 @@ class HomePage(QWidget):
             groups = [("", "", paths)]
 
         closed = set(self.settings.data.get("collapsed", []))
+        order = self._folder_order()
         cards = []
         for name, tip, files in groups:
             if name and (files or (edits and not query)):
                 color = self.settings.data.get("colors", {}).get(tip, "")
                 head = FolderHead(name, len(files), color, tip in closed and not query)
+                head.path = tip if tip in order and len(order) > 1 and not query else ""
+                head.reordered.connect(lambda src, d=tip: QTimer.singleShot(0, lambda: self._reorder(src, d)))
                 head.toggled.connect(lambda d=tip: self._toggle_folder(d))
                 head.menuRequested.connect(lambda pos, d=tip: self._folder_menu(pos, Path(d)))
                 head.dropped.connect(lambda fs, d=tip: QTimer.singleShot(
@@ -2646,9 +2677,42 @@ class HomePage(QWidget):
         if menu.actions():
             menu.exec(e.globalPos())
 
+    def _folder_order(self) -> list:
+        """The folders you can reorder on this tab, in their current order."""
+        if self.tab == "folders":
+            return [str(Path(f)) for f in self.settings.data.get("folders", [])]
+        if self.tab == "edits":
+            return [str(d) for d in self.settings.my_folders()]
+        return []
+
+    def _reorder(self, src: str, dst: str = "", step: int = 0):
+        """Move a folder to where `dst` is, or by `step` places (use a big number for the ends)."""
+        order = self._folder_order()
+        if src not in order:
+            return
+        i = order.index(src)
+        if dst:
+            if dst not in order or dst == src:
+                return
+            j = order.index(dst)
+        else:
+            j = max(0, min(len(order) - 1, i + step))
+        order.insert(j, order.pop(i))
+        self.settings.data["folders" if self.tab == "folders" else "folder_order"] = order
+        self.settings.save()
+        self.refresh()
+
     def _folder_menu(self, pos, folder: Path):
         menu = QMenu(self)
         menu.addAction("Open folder location", lambda: open_folder_or_warn(self, folder))
+        order, key = self._folder_order(), str(folder)
+        if key in order and len(order) > 1:
+            i = order.index(key)
+            for label, step, ok in (("Move to top", -999, i > 0), ("Move up", -1, i > 0),
+                                    ("Move down", 1, i < len(order) - 1),
+                                    ("Move to bottom", 999, i < len(order) - 1)):
+                menu.addAction(label, lambda st=step: QTimer.singleShot(
+                    0, lambda: self._reorder(key, step=st))).setEnabled(ok)
         colors = menu.addMenu("Color")
         for label, value in COLORS.items():
             swatch = QPixmap(14, 14)
