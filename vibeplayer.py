@@ -141,7 +141,7 @@ from PyQt6.QtGui import (
     QPainterPath, QPen, QPixmap, QRadialGradient, QRegion,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QColorDialog, QRubberBand, QButtonGroup, QComboBox, QDialog, QGridLayout, QInputDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QAbstractItemView, QApplication, QColorDialog, QListView, QTreeView, QRubberBand, QButtonGroup, QComboBox, QDialog, QGridLayout, QInputDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QDoubleSpinBox, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
     QScrollArea, QSlider, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
@@ -2608,21 +2608,28 @@ class HomePage(QWidget):
         self.lbl_folder.setText(self._short(str(self.settings.library_dir), 30))
         self.lbl_folder.setToolTip(str(self.settings.library_dir))
 
-    def add_folder(self, folder: str = ""):
+    def add_folder(self, folder=""):
+        """Add one folder, a list of folders, or (no argument) pick several in a dialog."""
         if not folder:
-            d = QFileDialog(self, "Add a video folder", str(Path.home()))
+            d = QFileDialog(self, "Add video folders (Ctrl+click or Shift+click to pick several)",
+                            str(Path.home()))
             d.setFileMode(QFileDialog.FileMode.Directory)
             d.setOption(QFileDialog.Option.DontUseNativeDialog, True)
             d.setOption(QFileDialog.Option.ShowDirsOnly, False)
+            for view in d.findChildren((QListView, QTreeView)):   # allow selecting more than one
+                view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
             d.resize(860, 540)
-            folder = d.selectedFiles()[0] if d.exec() else ""
-        if not folder:
+            folder = d.selectedFiles() if d.exec() else []
+        chosen = [folder] if isinstance(folder, str) else list(folder)
+        chosen = [c for c in chosen if c]
+        if not chosen:
             return
         folders = self.settings.data.setdefault("folders", [])
-        folder = str(Path(folder))
-        if folder not in folders:
-            folders.append(folder)
-            self.settings.save()
+        for f in chosen:
+            f = str(Path(f))
+            if f not in folders:
+                folders.append(f)
+        self.settings.save()
         self.tab_folders.setChecked(True)
         self._set_tab("folders")
 
@@ -3395,16 +3402,18 @@ class Player(QMainWindow):
 
     def dropEvent(self, e):
         self.home.hero.setActive(False)
+        dirs = [url.toLocalFile() for url in e.mimeData().urls()
+                if url.isLocalFile() and Path(url.toLocalFile()).is_dir()]
+        if dirs:                                   # one or several folders dropped together
+            if self.in_editor():
+                self.go_home()
+            if not self.in_editor():
+                self.home.add_folder(dirs)
+            e.acceptProposedAction()
+            return
         for url in e.mimeData().urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.is_dir():
-                    if self.in_editor():
-                        self.go_home()
-                    if not self.in_editor():
-                        self.home.add_folder(str(p))
-                    e.acceptProposedAction()
-                    return
                 if p.is_file():
                     self.load(p)
                     e.acceptProposedAction()
