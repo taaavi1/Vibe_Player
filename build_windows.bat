@@ -1,9 +1,9 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo.
-echo === VibePlayer - build ===
+echo === VibePlayer - install ===
 echo.
 
 if not exist vibeplayer.py (
@@ -17,50 +17,106 @@ if not exist vibeplayer.ico (
     exit /b 1
 )
 
-rem --- VLC (needed to run the app) ---
-if exist "%ProgramFiles%\VideoLAN\VLC\libvlc.dll" goto :have_vlc
-if exist "%ProgramFiles(x86)%\VideoLAN\VLC\libvlc.dll" goto :have_vlc
-if exist "%LOCALAPPDATA%\Programs\VideoLAN\VLC\libvlc.dll" goto :have_vlc
-echo VLC is not installed.
-choice /c YN /m "Install VLC now"
-if errorlevel 2 goto :skip_vlc
-winget install -e --id VideoLAN.VLC
-if not errorlevel 1 goto :have_vlc
-echo Could not install VLC automatically. Get it from https://www.videolan.org
-:skip_vlc
-echo Continuing, but VibePlayer will not start until VLC is installed.
-:have_vlc
+rem --- What is missing? (VLC, Python and FFmpeg are all needed) ---
+set "NEED_VLC=1"
+if exist "%ProgramFiles%\VideoLAN\VLC\libvlc.dll" set "NEED_VLC="
+if exist "%ProgramFiles(x86)%\VideoLAN\VLC\libvlc.dll" set "NEED_VLC="
+if exist "%LOCALAPPDATA%\Programs\VideoLAN\VLC\libvlc.dll" set "NEED_VLC="
 
-rem --- Python (needed to build the app) ---
+set "PY=py -3"
+set "NEED_PY="
 py -3 --version >nul 2>&1
-if not errorlevel 1 goto :have_python
-echo Python is not installed.
-choice /c YN /m "Install Python now"
-if errorlevel 2 goto :no_python
-winget install -e --id Python.Python.3.13
-if errorlevel 1 goto :no_python
+if errorlevel 1 set "NEED_PY=1"
+
+set "NEED_FF=1"
+where ffmpeg >nul 2>&1
+if not errorlevel 1 set "NEED_FF="
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe" set "NEED_FF="
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Packages\Gyan.FFmpeg*" set "NEED_FF="
+
+if not defined NEED_VLC if not defined NEED_PY if not defined NEED_FF goto :have_all
+
+echo These are needed and not installed yet:
+if defined NEED_VLC echo    - VLC (plays the video)
+if defined NEED_PY  echo    - Python (builds the app)
+if defined NEED_FF  echo    - FFmpeg (thumbnails and export)
 echo.
-echo Python is installed. Close this window and run this file again.
-pause
-exit /b 0
-:no_python
-echo Python is required to build. Get it from https://www.python.org/downloads/
-pause
-exit /b 1
-:have_python
+
+where winget >nul 2>&1
+if errorlevel 1 (
+    echo winget was not found, so they can't be installed automatically.
+    echo Get them here, install them, then run this file again:
+    echo    VLC     https://www.videolan.org
+    echo    Python  https://www.python.org/downloads/
+    echo    FFmpeg  https://ffmpeg.org/download.html
+    pause
+    exit /b 1
+)
+
+choice /c YN /t 15 /d Y /m "Install them all now (starts by itself in 15 seconds)"
+if errorlevel 2 goto :skipped
+
+echo.
+if defined NEED_VLC (
+    echo Installing VLC...
+    winget install -e --id VideoLAN.VLC --accept-package-agreements --accept-source-agreements
+)
+if defined NEED_PY (
+    echo.
+    echo Installing Python...
+    winget install -e --id Python.Python.3.13 --accept-package-agreements --accept-source-agreements
+)
+if defined NEED_FF (
+    echo.
+    echo Installing FFmpeg...
+    winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements
+)
+
+rem --- Pick up the new PATH so everything works in this same window ---
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "[Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'))"`) do set "PATH=%%P"
+
+if not defined NEED_PY goto :have_all
+py -3 --version >nul 2>&1
+if not errorlevel 1 goto :have_all
+for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do (
+    if exist "%%~fD\python.exe" set PY="%%~fD\python.exe"
+)
+%PY% --version >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo Python was installed but this window can't see it yet.
+    echo Close this window and run this file again - nothing else needs installing.
+    pause
+    exit /b 1
+)
+goto :have_all
+
+:skipped
+echo.
+if defined NEED_PY (
+    echo Python is required to build the app. Get it from https://www.python.org/downloads/
+    pause
+    exit /b 1
+)
+echo Continuing without the rest. VibePlayer needs VLC to play videos and FFmpeg to
+echo make thumbnails and export, so install them before using it.
+
+:have_all
+echo.
+rem A running VibePlayer locks its own files, so close it before rebuilding
+taskkill /f /im VibePlayer.exe >nul 2>&1
 
 echo [1/3] Installing / updating packages...
-py -m pip install --upgrade pyinstaller PyQt6 python-vlc
+%PY% -m pip install --upgrade pyinstaller PyQt6 python-vlc
 if errorlevel 1 goto :fail
 
 echo.
 echo [2/3] Building VibePlayer.exe (this takes a minute)...
-py -m PyInstaller --noconfirm --clean --distpath . --noconsole --name VibePlayer --icon vibeplayer.ico vibeplayer.py
+%PY% -m PyInstaller --noconfirm --clean --distpath . --noconsole --name VibePlayer --icon vibeplayer.ico vibeplayer.py
 if errorlevel 1 goto :fail
-
-echo.
 if not exist "VibePlayer\VibePlayer.exe" goto :fail
 
+echo.
 rem Clean up temporary build files (the VibePlayer folder holds the app)
 if exist build rmdir /s /q build
 if exist VibePlayer.spec del /q VibePlayer.spec

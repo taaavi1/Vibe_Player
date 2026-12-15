@@ -138,7 +138,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QDrag, QKeySequence, QShortcut, QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter,
-    QPainterPath, QPen, QPixmap, QRadialGradient, QRegion,
+    QImage, QPainterPath, QPen, QPixmap, QRadialGradient, QRegion, QTransform,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QColorDialog, QListView, QTreeView, QRubberBand, QButtonGroup, QComboBox, QDialog, QGridLayout, QInputDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
@@ -560,6 +560,34 @@ def open_folder(folder: Path) -> bool:
     return QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
+_FFMPEG: list = []
+
+
+def find_ffmpeg():
+    """ffmpeg on PATH, or where winget puts it (a fresh install isn't on PATH until a new sign-in)."""
+    if _FFMPEG:
+        return _FFMPEG[0]
+    found = shutil.which("ffmpeg")
+    if not found:
+        spots = []
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            winget = Path(local) / "Microsoft" / "WinGet"
+            spots.append(winget / "Links" / "ffmpeg.exe")
+            try:
+                spots += sorted((winget / "Packages").glob("Gyan.FFmpeg*/ffmpeg-*/bin/ffmpeg.exe"),
+                                reverse=True)
+            except OSError:
+                pass
+        for var in ("ProgramFiles", "ProgramFiles(x86)"):
+            if os.environ.get(var):
+                spots.append(Path(os.environ[var]) / "ffmpeg" / "bin" / "ffmpeg.exe")
+        found = next((str(p) for p in spots if p.is_file()), None)
+    if found:
+        _FFMPEG.append(found)
+    return found
+
+
 def reveal_in_folder(path: Path) -> bool:
     """Open the file manager with `path` selected (or just its folder)."""
     if not path.exists():
@@ -659,6 +687,7 @@ class Settings:
             pass
         if not self.data.get("darkplayer_moved"):
             self._leave_dark_player()
+        self.ensure_dirs()
 
     def _leave_dark_player(self):
         """One time: save new clips to a VibePlayer folder; old clips stay listed."""
@@ -691,6 +720,46 @@ class Settings:
     @library_dir.setter
     def library_dir(self, p: Path):
         self.data["library_dir"] = str(p)
+        self.save()
+        self.ensure_dirs()
+
+    @property
+    def shots_dir(self) -> Path:
+        custom = self.data.get("shots_dir")
+        return Path(custom) if custom else self.library_dir / "Screenshots"
+
+    @shots_dir.setter
+    def shots_dir(self, p: Path):
+        self.data["shots_dir"] = str(p)
+        self.save()
+        self.ensure_dirs()
+
+    def ensure_dirs(self):
+        """Make the library and screenshots folders if they don't exist (first run, or deleted)."""
+        for d in (self.library_dir, self.shots_dir):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+
+    def folder_renamed(self, old: str, new: str):
+        """A library folder was renamed: keep every saved path that points into it."""
+        def fix(x):
+            if isinstance(x, str) and (x == old or x.startswith(old + os.sep)):
+                return new + x[len(old):]
+            return x
+        for key in ("exports", "recent", "hidden", "folders", "collapsed", "folder_order"):
+            if isinstance(self.data.get(key), list):
+                self.data[key] = [fix(x) for x in self.data[key]]
+        for key in ("colors", "resume"):
+            if isinstance(self.data.get(key), dict):
+                self.data[key] = {fix(k): v for k, v in self.data[key].items()}
+        if isinstance(self.data.get("video_order"), dict):
+            fixed = {}
+            for k, lst in self.data["video_order"].items():
+                tab, _sep, tip = k.partition("|")
+                fixed[f"{tab}|{fix(tip)}"] = [fix(x) for x in lst]
+            self.data["video_order"] = fixed
         self.save()
 
     def add_recent(self, path: Path):
@@ -746,7 +815,7 @@ class Settings:
     def my_folders(self) -> list[Path]:
         try:
             found = sorted((d for d in self.library_dir.iterdir()
-                            if d.is_dir() and d.name != "Screenshots"
+                            if d.is_dir() and d.name != "Screenshots" and d != self.shots_dir
                             and not d.name.startswith(".")),
                            key=lambda d: d.name.lower())
         except OSError:
@@ -885,6 +954,24 @@ def draw_icon(p: QPainter, kind: str, rect: QRectF, color: QColor):
         p.setPen(solid)
         p.setBrush(color)
         p.drawPath(path)
+
+    elif kind == "edit":                      # pencil, for things you edit (screenshots)
+        shaft, tip = QPainterPath(), QPainterPath()
+        shaft.moveTo(pt(0.20, -0.28))
+        shaft.lineTo(pt(0.28, -0.20))
+        shaft.lineTo(pt(-0.08, 0.16))
+        shaft.lineTo(pt(-0.16, 0.08))
+        shaft.closeSubpath()
+        tip.moveTo(pt(-0.16, 0.08))
+        tip.lineTo(pt(-0.08, 0.16))
+        tip.lineTo(pt(-0.28, 0.28))
+        tip.closeSubpath()
+        p.setPen(solid)
+        p.setBrush(color)
+        p.drawPath(shaft)
+        p.drawPath(tip)
+        p.setPen(line)
+        p.drawLine(pt(0.02, 0.30), pt(0.28, 0.30))
 
     elif kind == "pause":
         p.setPen(Qt.PenStyle.NoPen)
@@ -1375,7 +1462,7 @@ class ThumbLoader(QObject):
     def _next(self):
         if self.proc is not None or not self.queue:
             return
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             self.queue.clear()
             return
@@ -1440,6 +1527,11 @@ class VideoCard(QWidget):
     moveRequested = pyqtSignal(str, str)
     renameRequested = pyqtSignal(str)
     hideRequested = pyqtSignal(str)
+    reorderDrop = pyqtSignal(list, str)      # (dragged files, the card they were dropped on)
+    group_key = ""
+    can_delete = True
+    hide_label = "Remove from Recent"
+    _drop_over = False
     move_targets = ()
     can_hide = False
     in_trash = False
@@ -1457,8 +1549,29 @@ class VideoCard(QWidget):
             self._press = None
             self.dragRequested.emit(self)
 
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(MIME_FILES):
+            e.acceptProposedAction()
+            self._drop_over = True
+            self.update()
+
+    def dragLeaveEvent(self, e):
+        self._drop_over = False
+        self.update()
+
+    def dropEvent(self, e):
+        self._drop_over = False
+        self.update()
+        files = [f for f in bytes(e.mimeData().data(MIME_FILES)).decode("utf-8").split("\n") if f]
+        if files:
+            e.acceptProposedAction()
+            self.reorderDrop.emit(files, str(self.path))
+
     def paintEvent(self, e):
         self._paint(e)
+        if self._drop_over:
+            p = QPainter(self)
+            p.fillRect(QRectF(0, 8, 4, self.height() - 16), ACCENT)
         if self.selected:
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1525,7 +1638,7 @@ class VideoCard(QWidget):
                 self.update()
             elif self.can_hide and QRectF(14, 14, 30, 30).contains(e.position()):
                 self.hideRequested.emit(str(self.path))
-            elif self._trash_rect().contains(e.position()):
+            elif self.can_delete and self._trash_rect().contains(e.position()):
                 self.deleteRequested.emit(str(self.path))
             else:
                 self.opened.emit(str(self.path))
@@ -1540,8 +1653,12 @@ class VideoCard(QWidget):
             self.bulkMenu.emit(e.globalPos())
             return
         menu = QMenu(self)
-        a_open = menu.addAction("Open in editor")
-        a_show = menu.addAction("Show in folder")
+        is_shot = self.path.suffix.lower() in IMAGE_EXTS
+        a_open = menu.addAction("Edit screenshot" if is_shot else "Open in editor")
+        if is_shot:
+            menu.addAction("Open in image viewer", lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self.path))))
+        a_show = menu.addAction("Open in folder")
         a_copy = menu.addAction("Copy file (paste into chat)")
         if not self.in_trash:
             menu.addAction("Rename...", lambda: self.renameRequested.emit(str(self.path)))
@@ -1551,9 +1668,9 @@ class VideoCard(QWidget):
                 if folder != self.path.parent:
                     sm.addAction(name, lambda _c=False, d=str(folder): self.moveRequested.emit(str(self.path), d))
         if self.can_hide:
-            menu.addAction("Remove from Recent", lambda: self.hideRequested.emit(str(self.path)))
+            menu.addAction(self.hide_label, lambda: self.hideRequested.emit(str(self.path)))
         menu.addSeparator()
-        a_del = menu.addAction("Delete file...")
+        a_del = menu.addAction("Delete file...") if self.can_delete else None
         chosen = menu.exec(e.globalPos())
         if chosen == a_open:
             self.opened.emit(str(self.path))
@@ -1561,7 +1678,7 @@ class VideoCard(QWidget):
             self.revealRequested.emit(str(self.path))
         elif chosen == a_copy:
             self.copyRequested.emit(str(self.path))
-        elif chosen == a_del:
+        elif a_del is not None and chosen == a_del:
             self.deleteRequested.emit(str(self.path))
 
     def _paint(self, _):
@@ -1609,7 +1726,7 @@ class VideoCard(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(g)
             p.drawEllipse(circ)
-            draw_icon(p, "play", circ, QColor("white"))
+            draw_icon(p, "edit" if self.path.suffix.lower() in IMAGE_EXTS else "play", circ, QColor("white"))
 
         if self._hover and self.can_hide:          # x = remove from Recent
             p.setPen(Qt.PenStyle.NoPen)
@@ -1619,7 +1736,7 @@ class VideoCard(QWidget):
             p.drawLine(QPointF(24, 24), QPointF(34, 34))
             p.drawLine(QPointF(34, 24), QPointF(24, 34))
 
-        if self._hover:
+        if self._hover and self.can_delete:
             r = self._trash_rect()
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(8, 9, 13, 220))
@@ -1770,7 +1887,7 @@ class Toast(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet("background: #1b181c; color: #f1ece8; font-size: 13px;")
-        self.on_click = on_click
+        self.on_click, self.image, self.owner = on_click, Path(image), owner
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 12, 18, 12)
         lay.setSpacing(12)
@@ -1795,128 +1912,407 @@ class Toast(QWidget):
         self.timer.start(3000)
         self.show()
 
-    def mouseReleaseEvent(self, _e):
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.RightButton:
+            self.timer.stop()                      # keep it on screen while the menu is open
+            self.fade.stop()
+            self.setWindowOpacity(1.0)
+            menu = QMenu(self)
+            menu.addAction("Open in folder", lambda: reveal_or_warn(self.owner, self.image))
+            menu.addAction("Open image", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.image))))
+            menu.addAction("Show in library", self.on_click)
+            menu.exec(e.globalPosition().toPoint())
+            self.close()
+            return
         self.close()
         self.on_click()
 
 
-class AudioLanes(QWidget):
-    """Clip audio (fixed) and music track. Drag the music to move it, drag its edges to trim."""
-    def __init__(self, win):
-        super().__init__()
-        self.win, self.pics, self.keys, self.drag = win, {}, {}, None
-        self.setFixedHeight(76)
-        self.setMouseTracking(True)
+class ShotCanvas(QWidget):
+    """The screenshot, drawn to fit. Tools paint straight onto a QImage; every change can be undone."""
 
-    def sync(self):
-        for name, path in (("video", self.win.current_path), ("music", self.win.extra_audio)):
-            if self.keys.get(name) != path:
-                self.keys[name] = path
-                self.pics.pop(name, None)
-                if path:
-                    self._render(name, path)
+    def __init__(self, image: QImage):
+        super().__init__()
+        self.img = image.convertToFormat(QImage.Format.Format_ARGB32)
+        self.undo: list = []
+        self.tool, self.color, self.size = "pen", QColor("#ff3b30"), 6
+        self.a = self.b = self.last = None
+        self.setMouseTracking(True)
+        self.setMinimumSize(640, 380)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _fit(self):
+        m = 12
+        sc = min((self.width() - 2 * m) / self.img.width(), (self.height() - 2 * m) / self.img.height(), 2.0)
+        sc = max(sc, 0.01)
+        off = QPointF((self.width() - self.img.width() * sc) / 2, (self.height() - self.img.height() * sc) / 2)
+        return sc, off
+
+    def _to_img(self, pos) -> QPointF:
+        sc, off = self._fit()
+        x = max(0.0, min(self.img.width(), (pos.x() - off.x()) / sc))
+        y = max(0.0, min(self.img.height(), (pos.y() - off.y()) / sc))
+        return QPointF(x, y)
+
+    def push_undo(self):
+        self.undo.append(self.img.copy())
+        del self.undo[:-30]
+
+    def do_undo(self):
+        if self.undo:
+            self.img = self.undo.pop()
+            self.update()
+
+    def rotate(self):
+        self.push_undo()
+        self.img = self.img.transformed(QTransform().rotate(90))
         self.update()
 
-    def _render(self, name, path):
-        ffmpeg = shutil.which("ffmpeg")
+    def _painter(self) -> QPainter:
+        p = QPainter(self.img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(self.color, self.size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        return p
+
+    def _rect(self) -> QRectF:
+        return QRectF(self.a, self.b).normalized()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#0d0b0e"))
+        sc, off = self._fit()
+        target = QRectF(off.x(), off.y(), self.img.width() * sc, self.img.height() * sc)
+        p.drawImage(target, self.img)
+        if self.a is not None and self.b is not None:
+            r = self._rect()
+            view = QRectF(off.x() + r.x() * sc, off.y() + r.y() * sc, r.width() * sc, r.height() * sc)
+            if self.tool == "crop":
+                p.fillRect(target, QColor(0, 0, 0, 120))
+                p.drawImage(view, self.img, r)
+                p.setPen(QPen(QColor("#ffffff"), 1.5, Qt.PenStyle.DashLine))
+            else:
+                p.setPen(QPen(self.color, max(1.0, self.size * sc)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(view)
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = self._to_img(e.position())
+        if self.tool == "pen":
+            self.push_undo()
+            self.last = pos
+            p = self._painter()
+            p.drawPoint(pos)
+            p.end()
+        elif self.tool == "text":
+            text, ok = QInputDialog.getText(self, "Add text", "Text:")
+            if ok and text.strip():
+                self.push_undo()
+                p = self._painter()
+                f = QFont(self.font())
+                f.setBold(True)
+                f.setPixelSize(max(18, self.size * 5))
+                p.setFont(f)
+                p.drawText(QRectF(pos.x(), pos.y(), self.img.width() - pos.x(), self.img.height() - pos.y()),
+                           int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                               | Qt.TextFlag.TextDontClip), text)
+                p.end()
+        else:
+            self.a = self.b = pos
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        pos = self._to_img(e.position())
+        if self.tool == "pen" and self.last is not None:
+            p = self._painter()
+            p.drawLine(self.last, pos)
+            p.end()
+            self.last = pos
+        elif self.a is not None:
+            self.b = pos
+        self.update()
+
+    def mouseReleaseEvent(self, _e):
+        if self.tool in ("box", "crop") and self.a is not None:
+            r = self._rect()
+            if r.width() > 6 and r.height() > 6:
+                self.push_undo()
+                if self.tool == "box":
+                    p = self._painter()
+                    p.drawRect(r)
+                    p.end()
+                else:
+                    self.img = self.img.copy(r.toRect())
+        self.a = self.b = self.last = None
+        self.update()
+
+
+class ShotEditor(QDialog):
+    """Draw, box, write on, crop or rotate a screenshot, then save it or save a copy."""
+
+    def __init__(self, parent, path: Path):
+        super().__init__(parent)
+        self.path, self.saved = path, None
+        self.setWindowTitle(f"Edit screenshot - {path.name}")
+        self.resize(1040, 720)
+        self.canvas = ShotCanvas(QImage(str(path)))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        group = QButtonGroup(self)
+        for key, label in (("pen", "Draw"), ("box", "Box"), ("text", "Text"), ("crop", "Crop")):
+            b = QPushButton(label)
+            b.setObjectName("tab")
+            b.setCheckable(True)
+            b.setChecked(key == "pen")
+            group.addButton(b)
+            b.clicked.connect(lambda _c=False, k=key: setattr(self.canvas, "tool", k))
+            bar.addWidget(b)
+        bar.addSpacing(14)
+        self.swatches = []
+        for c in ("#ff3b30", "#ff9500", "#ffd60a", "#34c759", "#0a84ff", "#ffffff", "#000000"):
+            sw = QPushButton()
+            sw.setFixedSize(24, 24)
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.clicked.connect(lambda _c=False, col=c: self._set_color(col))
+            self.swatches.append((sw, c))
+            bar.addWidget(sw)
+        self._set_color("#ff3b30")
+        bar.addSpacing(10)
+        bar.addWidget(QLabel("Size"))
+        size = QSlider(Qt.Orientation.Horizontal)
+        size.setRange(2, 40)
+        size.setValue(6)
+        size.setFixedWidth(120)
+        size.valueChanged.connect(lambda v: setattr(self.canvas, "size", v))
+        bar.addWidget(size)
+        bar.addStretch(1)
+        for label, slot in (("Undo", self.canvas.do_undo), ("Rotate", self.canvas.rotate),
+                            ("Copy", self._copy)):
+            b = QPushButton(label)
+            b.setObjectName("link")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, f=slot: f())
+            bar.addWidget(b)
+        lay.addLayout(bar)
+        lay.addWidget(self.canvas, 1)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        for text, name, slot in (("Cancel", "", self.reject), ("Save as copy", "", lambda: self._save(True)),
+                                 ("Save", "primary", lambda: self._save(False))):
+            b = QPushButton(text)
+            b.setObjectName(name)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _c=False, f=slot: f())
+            bottom.addWidget(b)
+        lay.addLayout(bottom)
+
+    def _set_color(self, col: str):
+        self.canvas.color = QColor(col)
+        for sw, c in self.swatches:
+            ring = "#ffffff" if c == col else "#3a343a"
+            sw.setStyleSheet(f"background: {c}; border: 2px solid {ring}; border-radius: 12px;")
+
+    def _copy(self):
+        QApplication.clipboard().setImage(self.canvas.img)
+
+    def _save(self, as_copy: bool):
+        target = unique_path(self.path.with_name(f"{self.path.stem}_edited{self.path.suffix}")) \
+            if as_copy else self.path
+        if self.canvas.img.save(str(target)):
+            self.saved = target
+            self.accept()
+        else:
+            ask(self, "Couldn't save", "The image could not be written. The file may be open elsewhere.",
+                [("OK", "primary")])
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Z and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.canvas.do_undo()
+        else:
+            super().keyPressEvent(e)
+
+    def reject(self):
+        if self.canvas.undo and ask(self, "Discard your changes?",
+                                    "This screenshot has edits you haven't saved.",
+                                    [("Keep editing", "primary"), ("Discard", "danger")]) != 1:
+            return
+        super().reject()
+
+
+class AudioLanes(QWidget):
+    """The clip's own sound (fixed) and one lane per music track. Drag a track to move it, drag
+    its edges to trim it, right-click for more; the last lane adds another track."""
+    MIN_MS = 200
+
+    def __init__(self, win):
+        super().__init__()
+        self.win, self.pics, self.keys, self.drag, self.sel = win, {}, {}, None, -1
+        self.setMouseTracking(True)
+        self.refresh()
+
+    def _lane(self) -> int:
+        n = len(self.win.tracks)
+        return 36 if n <= 1 else 28 if n <= 3 else 22
+
+    def refresh(self):
+        h = 4 + (len(self.win.tracks) + 2) * self._lane()
+        if self.maximumHeight() != h:
+            self.setFixedHeight(h)
+        self.update()
+
+    def sync(self):
+        w = self.win
+        want = {"video": w.current_path}
+        for t in w.tracks:
+            want[str(t["path"])] = t["path"]
+        for k in [k for k in self.keys if k not in want]:     # files no longer used
+            self.keys.pop(k)
+            self.pics.pop(k, None)
+        for k, path in want.items():
+            if self.keys.get(k) != path:
+                self.keys[k] = path
+                self.pics.pop(k, None)
+                if path:
+                    self._render(k, path)
+        self.refresh()
+        w._sync_track_vols()
+
+    def _render(self, key, path):
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             return
-        out = APP_DIR / f"wave_{name}.png"
+        out = APP_DIR / f"wave_{hashlib.md5(key.encode('utf-8', 'replace')).hexdigest()[:12]}.png"
         out.unlink(missing_ok=True)
         proc = QProcess(self)
 
         def done(*_a):
-            if self.keys.get(name) != path:
+            if self.keys.get(key) != path:
                 return
-            self.pics[name] = QPixmap(str(out))
+            self.pics[key] = QPixmap(str(out))
+            out.unlink(missing_ok=True)
             log = bytes(proc.readAllStandardError()).decode("utf-8", "replace")
             m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", log)
-            if name == "music" and m:
-                w = self.win
-                w.mus_len = int((int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) * 1000)
-                w.mus_out = w.mus_len
+            if key != "video" and m:
+                length = int((int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) * 1000)
+                for t in self.win.tracks:
+                    if t["path"] == path and not t["len"]:
+                        t["len"] = t["out"] = length
             self.update()
 
         proc.finished.connect(done)
         proc.start(ffmpeg, ["-y", "-i", str(path), "-filter_complex",
                             "showwavespic=s=1600x32:colors=white", "-frames:v", "1", str(out)])
 
-    def _span(self):
-        """Left and right edge of the music on the track."""
-        w, tl = self.win, self.win.timeline
-        end = min(tl.duration, w.mus_at + w.mus_out - w.mus_in)
-        return tl._x(w.mus_at), tl._x(end)
+    def _span(self, t):
+        """Left and right edge of a track's bar."""
+        tl = self.win.timeline
+        return tl._x(t["at"]), tl._x(min(tl.duration, t["at"] + t["out"] - t["in"]))
 
-    def paintEvent(self, _e):
-        w, tl = self.win, self.win.timeline
-        if not w.current_path or tl.duration <= 0:
-            return
-        p = QPainter(self)
-        left, right = tl._x(0), tl._x(tl.duration)
-        for lane, name in enumerate(("video", "music")):
-            y = 4 + lane * 36
-            p.fillRect(QRectF(left, y, right - left, 32), T("#1b181c"))
-            pm = self.pics.get(name)
-            has_wave = pm is not None and not pm.isNull()
-            if lane == 0:
-                p.fillRect(QRectF(left, y, right - left, 32), T("#ff6a00", 90))
-                if has_wave:
-                    p.drawPixmap(QRectF(left, y, right - left, 32), pm, QRectF(pm.rect()))
-                text = "Clip audio" + (" (muted)" if w.mute_audio else "")
-            elif not w.extra_audio:
-                text = "+  Click to add music"
-            else:
-                a, b = self._span()
-                p.fillRect(QRectF(a, y, b - a, 32), T("#ff6a00", 140))
-                if has_wave and w.mus_len:
-                    per = pm.width() / w.mus_len
-                    shown = min(tl.duration - w.mus_at, w.mus_out - w.mus_in)
-                    p.drawPixmap(QRectF(a, y, b - a, 32), pm,
-                                 QRectF(w.mus_in * per, 0, shown * per, pm.height()))
-                p.fillRect(QRectF(a, y, 5, 32), T("#ffffff"))
-                p.fillRect(QRectF(b - 5, y, 5, 32), T("#ffffff"))
-                text = w.extra_audio.name
-            p.setPen(T("#f1ece8"))
-            p.drawText(QRectF(left + 10, y, right - left, 32), Qt.AlignmentFlag.AlignVCenter, text)
+    def _row_of(self, y):
+        lane = self._lane()
+        r = int((y - 4) // lane)
+        if y < 4 or (y - 4) % lane >= lane - 4 or r > len(self.win.tracks) + 1:
+            return None
+        return r
 
-    def _mode(self, x):
-        a, b = self._span()
+    def _index(self, row):
+        """Track index for a lane row (None for the clip lane, the add lane or nothing)."""
+        n = len(self.win.tracks)
+        return row - 1 if row is not None and 1 <= row <= n else None
+
+    def _mode(self, t, x):
+        a, b = self._span(t)
         if abs(x - a) <= 8:
             return "in"
         if abs(x - b) <= 8:
             return "out"
         return "move" if a < x < b else None
 
+    def paintEvent(self, _e):
+        w, tl = self.win, self.win.timeline
+        if not w.current_path or tl.duration <= 0:
+            return
+        p = QPainter(self)
+        lane, n = self._lane(), len(w.tracks)
+        bh = lane - 4
+        left, right = tl._x(0), tl._x(tl.duration)
+        for row in range(n + 2):
+            y = 4 + row * lane
+            p.fillRect(QRectF(left, y, right - left, bh), T("#1b181c"))
+            idx = self._index(row)
+            if row == 0:
+                pm = self.pics.get("video")
+                p.fillRect(QRectF(left, y, right - left, bh), T("#ff6a00", 90))
+                if pm is not None and not pm.isNull():
+                    p.drawPixmap(QRectF(left, y, right - left, bh), pm, QRectF(pm.rect()))
+                text = "Clip audio" + (" (muted)" if w.mute_audio else "")
+            elif idx is None:
+                text = "+  Click to add music"
+            else:
+                t = w.tracks[idx]
+                a, b = self._span(t)
+                p.fillRect(QRectF(a, y, b - a, bh), T("#ff6a00", 190 if idx == self.sel else 140))
+                pm = self.pics.get(str(t["path"]))
+                if pm is not None and not pm.isNull() and t["len"]:
+                    per = pm.width() / t["len"]
+                    shown = min(tl.duration - t["at"], t["out"] - t["in"])
+                    p.drawPixmap(QRectF(a, y, b - a, bh), pm,
+                                 QRectF(t["in"] * per, 0, shown * per, pm.height()))
+                p.fillRect(QRectF(a, y, 5, bh), T("#ffffff"))
+                p.fillRect(QRectF(b - 5, y, 5, bh), T("#ffffff"))
+                text = t["path"].name
+            p.setPen(T("#f1ece8"))
+            p.drawText(QRectF(left + 10, y, right - left, bh), Qt.AlignmentFlag.AlignVCenter, text)
+
     def mousePressEvent(self, e):
         w = self.win
-        if e.button() != Qt.MouseButton.LeftButton or not w.current_path or e.position().y() < 38:
+        if e.button() != Qt.MouseButton.LeftButton or not w.current_path or w.timeline.duration <= 0:
             return
-        if not w.extra_audio:
+        row = self._row_of(e.position().y())
+        if row is None or row == 0:
+            return
+        idx = self._index(row)
+        if idx is None:
             w.add_audio()
             return
-        mode = self._mode(e.position().x())
+        self.sel = idx
+        t = w.tracks[idx]
+        mode = self._mode(t, e.position().x())
         if mode:
-            self.drag = (mode, w.timeline._ms(e.position().x()), w.mus_at, w.mus_in, w.mus_out)
+            self.drag = (idx, mode, w.timeline._ms(e.position().x()), t["at"], t["in"], t["out"])
+        self.update()
 
     def mouseMoveEvent(self, e):
         w, x = self.win, e.position().x()
         if not self.drag:
-            on_music = e.position().y() >= 38
-            mode = self._mode(x) if on_music and w.extra_audio else None
+            row = self._row_of(e.position().y())
+            idx = self._index(row)
+            mode = self._mode(w.tracks[idx], x) if idx is not None else None
+            add = row is not None and row > 0 and idx is None
             self.setCursor(Qt.CursorShape.SizeHorCursor if mode in ("in", "out") else
                            Qt.CursorShape.OpenHandCursor if mode else
-                           Qt.CursorShape.PointingHandCursor if on_music and not w.extra_audio
-                           else Qt.CursorShape.ArrowCursor)
+                           Qt.CursorShape.PointingHandCursor if add else Qt.CursorShape.ArrowCursor)
             return
-        mode, ms, at, m_in, m_out = self.drag
+        idx, mode, ms, at, m_in, m_out = self.drag
+        if idx >= len(w.tracks):
+            self.drag = None
+            return
+        t = w.tracks[idx]
         d = w.timeline._ms(x) - ms
         if mode == "move":
-            w.mus_at = max(0, min(at + d, w.timeline.duration - 200))
+            t["at"] = max(0, min(at + d, w.timeline.duration - 200))
         elif mode == "in":
-            d = max(-m_in, -at, min(d, m_out - m_in - 200))
-            w.mus_in, w.mus_at = m_in + d, at + d
+            d = max(-m_in, -at, min(d, m_out - m_in - self.MIN_MS))
+            t["in"], t["at"] = m_in + d, at + d
         else:
-            w.mus_out = max(m_in + 200, min(m_out + d, w.mus_len or m_out))
+            t["out"] = max(m_in + self.MIN_MS, min(m_out + d, t["len"] or m_out))
         self.update()
 
     def mouseReleaseEvent(self, _e):
@@ -1924,15 +2320,15 @@ class AudioLanes(QWidget):
 
     def contextMenuEvent(self, e):
         w = self.win
-        if not w.extra_audio:
+        idx = self._index(self._row_of(e.pos().y()))
+        if idx is None:
             return
+        self.sel = idx
+        self.update()
         menu = QMenu(self)
-        menu.addAction("Change music file...", w.add_audio)
-
-        def remove():
-            w.extra_audio = None
-            self.sync()
-        menu.addAction("Remove music", remove)
+        menu.addAction("Change music file...", lambda: w.change_audio(idx))
+        menu.addAction("Duplicate", lambda: w.duplicate_audio(idx))
+        menu.addAction("Remove track", lambda: w.remove_audio(idx))
         menu.exec(e.globalPos())
 
 
@@ -2455,13 +2851,14 @@ class HomePage(QWidget):
         row = QHBoxLayout()
         row.setSpacing(4)
         self.tab_edits = QPushButton("Your edits")
+        self.tab_draft = QPushButton("Editing")
         self.tab_recent = QPushButton("Recent")
         self.tab_folders = QPushButton("Folders")
         self.tab_shots = QPushButton("Screenshots")
         self.tab_trash = QPushButton("Trash")
         group = QButtonGroup(self)
         group.setExclusive(True)
-        for b, name in ((self.tab_edits, "edits"), (self.tab_recent, "recent"),
+        for b, name in ((self.tab_edits, "edits"), (self.tab_draft, "draft"), (self.tab_recent, "recent"),
                         (self.tab_folders, "folders"),
                         (self.tab_shots, "shots"),
                         (self.tab_trash, "trash")):
@@ -2481,6 +2878,7 @@ class HomePage(QWidget):
         self.btn_open_folder.clicked.connect(self._open_folder)
         self.btn_change_folder.clicked.connect(self._change_folder)
         row.addWidget(self.tab_edits)
+        row.addWidget(self.tab_draft)
         row.addWidget(self.tab_recent)
         row.addWidget(self.tab_folders)
         row.addWidget(self.tab_shots)
@@ -2553,8 +2951,10 @@ class HomePage(QWidget):
 
     def refresh(self):
         edits = self.tab == "edits"
+        self.tab_draft.setText("Editing  •" if getattr(self.window(), "draft", None) else "Editing")
         paths = (self.list_trash() if self.tab == "trash" else
                  self.list_shots() if self.tab == "shots" else
+                 self.list_draft() if self.tab == "draft" else
                  self.settings.list_library() if edits else
                  self.settings.list_folders() if self.tab == "folders" else
                  self.settings.list_recent())
@@ -2568,10 +2968,17 @@ class HomePage(QWidget):
         mine = self.settings.my_folders() if edits else []
         targets = [(d.name, d) for d in mine] + [("Unsorted", lib)] if mine else []
 
-        def make(p):
+        def make(p, group_key=""):
             c = VideoCard(p, self.settings, self.loader)
+            c.group_key = group_key
+            c.setAcceptDrops(self.tab != "trash")
+            c.reorderDrop.connect(self._card_drop)
             if self.tab == "shots":
-                c.opened.connect(lambda s: QDesktopServices.openUrl(QUrl.fromLocalFile(s)))
+                c.opened.connect(lambda s: QTimer.singleShot(0, lambda: self._edit_shot(s)))
+            elif self.tab == "draft":
+                c.opened.connect(lambda _s: QTimer.singleShot(0, self.window().resume_draft))
+                c.can_delete = False
+                c.hide_label = "Discard this edit"
             elif self.tab != "trash":
                 c.opened.connect(self.openPath)
             c.in_trash = self.tab == "trash"
@@ -2584,7 +2991,7 @@ class HomePage(QWidget):
             c.renameRequested.connect(lambda s: QTimer.singleShot(0, lambda: self._rename(s)))
             c.move_targets = targets
             c.hideRequested.connect(self._hide)
-            c.can_hide = self.tab == "recent"
+            c.can_hide = self.tab in ("recent", "draft")
             return c
 
         groups = []                              # (heading, tooltip, files)
@@ -2612,7 +3019,12 @@ class HomePage(QWidget):
                     0, lambda: self._move_many(fs, d)))
                 cards.append(head)
             if query or not name or tip not in closed:
-                cards += [make(p) for p in files]
+                gkey = f"{self.tab}|{tip}"
+                saved = self.settings.data.get("video_order", {}).get(gkey)
+                if saved:                      # your own order; files not in it (new ones) go first
+                    pos = {p: i for i, p in enumerate(saved)}
+                    files = sorted(files, key=lambda p: pos.get(str(p), -1))
+                cards += [make(p, gkey) for p in files]
         self.grid.setCards(cards)
 
         has = bool(cards)
@@ -2625,6 +3037,11 @@ class HomePage(QWidget):
                                "Your clips will show up here.")
         elif self.tab == "folders":
             self.empty.setText("Press Add folder, or drop a folder here, to see its videos.")
+        elif self.tab == "draft":
+            self.empty.setText("Nothing being edited.\nWhen you go back to the library with changes you haven't\n"
+                               "exported, your latest edit waits here so you can pick it up again.")
+        elif self.tab == "shots":
+            self.empty.setText("No screenshots yet.\nPress S while watching a video to take one.")
         else:
             self.empty.setText("Videos you open will show up here.")
         folders = self.settings.data.get("folders", [])
@@ -2633,11 +3050,13 @@ class HomePage(QWidget):
         self.btn_unhide.setVisible(self.tab == "recent" and bool(self.settings.data.get("hidden")))
         self.btn_add_folder.setVisible(self.tab == "folders")
         self.btn_remove_folder.setVisible(self.tab == "folders" and bool(folders))
-        self.lbl_folder.setVisible(edits)
-        self.btn_open_folder.setVisible(edits)
-        self.btn_change_folder.setVisible(edits)
-        self.lbl_folder.setText(self._short(str(self.settings.library_dir), 30))
-        self.lbl_folder.setToolTip(str(self.settings.library_dir))
+        shots = self.tab == "shots"
+        here = self.settings.shots_dir if shots else self.settings.library_dir
+        self.lbl_folder.setVisible(edits or shots)
+        self.btn_open_folder.setVisible(edits or shots)
+        self.btn_change_folder.setVisible(edits or shots)
+        self.lbl_folder.setText(self._short(str(here), 30))
+        self.lbl_folder.setToolTip(str(here))
 
     def add_folder(self, folder=""):
         """Add one folder, a list of folders, or (no argument) pick several in a dialog."""
@@ -2677,6 +3096,58 @@ class HomePage(QWidget):
         if menu.actions():
             menu.exec(e.globalPos())
 
+    def _card_drop(self, files: list, target: str):
+        QTimer.singleShot(0, lambda: self._do_card_drop(files, target))
+
+    def _do_card_drop(self, files: list, target: str):
+        """Dropped on another video: put the dragged ones next to it (or move them into its folder)."""
+        if self.search.text().strip():
+            return
+        card = next((c for c in self.grid.cards if isinstance(c, VideoCard) and str(c.path) == target), None)
+        if card is None:
+            return
+        same = [str(c.path) for c in self.grid.cards
+                if isinstance(c, VideoCard) and c.group_key == card.group_key]
+        outsiders = [f for f in files if f not in same]
+        if outsiders:
+            if self.tab == "edits":
+                self._move_many(outsiders, str(card.path.parent))
+            return
+        moving = [p for p in same if p in files]
+        if not moving or target in moving:
+            return
+        rest = [p for p in same if p not in moving]
+        at = rest.index(target) + (1 if same.index(moving[0]) < same.index(target) else 0)
+        rest[at:at] = moving
+        self.settings.data.setdefault("video_order", {})[card.group_key] = rest
+        self.settings.save()
+        self.refresh()
+
+    def _rename_folder(self, folder: str):
+        old = Path(folder)
+        name, ok = QInputDialog.getText(self, "Rename folder", "New name:",
+                                        QLineEdit.EchoMode.Normal, old.name)
+        name = name.strip().rstrip(".")
+        if not ok or not name or name == old.name:
+            return
+        new = old.with_name(name)
+        problem = ""
+        if any(ch in '<>:"/\\|?*' for ch in name):
+            problem = 'A name cannot contain < > : " / \\ | ? *'
+        elif name.lower() == "screenshots" or name.startswith("."):
+            problem = f'"{name}" can\'t be used as a folder name here.'
+        elif new.exists() and not new.samefile(old):
+            problem = f'"{name}" already exists.'
+        else:
+            try:
+                old.rename(new)
+                self.settings.folder_renamed(str(old), str(new))
+            except OSError:
+                problem = "A video in it may be open in another program."
+        if problem:
+            ask(self, "Couldn't rename", problem, [("OK", "primary")])
+        self.refresh()
+
     def _folder_order(self) -> list:
         """The folders you can reorder on this tab, in their current order."""
         if self.tab == "folders":
@@ -2706,6 +3177,9 @@ class HomePage(QWidget):
         menu = QMenu(self)
         menu.addAction("Open folder location", lambda: open_folder_or_warn(self, folder))
         order, key = self._folder_order(), str(folder)
+        if self.tab == "edits" and folder in self.settings.my_folders():
+            menu.addAction("Rename folder...", lambda: QTimer.singleShot(
+                0, lambda: self._rename_folder(key)))
         if key in order and len(order) > 1:
             i = order.index(key)
             for label, step, ok in (("Move to top", -999, i > 0), ("Move up", -1, i > 0),
@@ -2763,8 +3237,21 @@ class HomePage(QWidget):
         # refresh after the click has finished: it deletes the heading that was clicked
         QTimer.singleShot(0, self.refresh)
 
+    def list_draft(self) -> list:
+        d = getattr(self.window(), "draft", None)
+        return [d["path"]] if d and d["path"].is_file() else []
+
+    def _edit_shot(self, path_str: str):
+        dlg = ShotEditor(self.window(), Path(path_str))
+        if dlg.exec() and dlg.saved:
+            self.refresh()
+
     def _hide(self, path_str: str):
         """Forget a video: take it off the Recent list (the file itself is untouched)."""
+        if self.tab == "draft":                      # "Discard this edit"
+            self.window().draft = None
+            self.refresh()
+            return
         self.settings.data["recent"] = [r for r in self.settings.data.get("recent", []) if r != path_str]
         self.settings.save()
         self.refresh()
@@ -2953,7 +3440,7 @@ class HomePage(QWidget):
 
     def list_shots(self) -> list[Path]:
         try:
-            shots = [f for f in (self.settings.library_dir / "Screenshots").iterdir()
+            shots = [f for f in self.settings.shots_dir.iterdir()
                      if f.suffix.lower() in IMAGE_EXTS]
             return sorted(shots, key=lambda f: f.stat().st_mtime, reverse=True)
         except OSError:
@@ -2999,13 +3486,21 @@ class HomePage(QWidget):
                 c.reload()
 
     def _open_folder(self):
-        open_folder_or_warn(self, self.settings.library_dir)
+        here = self.settings.shots_dir if self.tab == "shots" else self.settings.library_dir
+        here.mkdir(parents=True, exist_ok=True) if not here.exists() else None
+        open_folder_or_warn(self, here)
 
     def _change_folder(self):
+        shots = self.tab == "shots"
+        cur = self.settings.shots_dir if shots else self.settings.library_dir
         d = QFileDialog.getExistingDirectory(
-            self, "Choose where your edits are saved", str(self.settings.library_dir))
+            self, "Choose where your screenshots are saved" if shots
+            else "Choose where your edits are saved", str(cur))
         if d:
-            self.settings.library_dir = Path(d)
+            if shots:
+                self.settings.shots_dir = Path(d)
+            else:
+                self.settings.library_dir = Path(d)
             self.refresh()
 
     def _delete(self, path_str: str):
@@ -3044,14 +3539,18 @@ class Player(QMainWindow):
         self.mute_audio = bool(exp.get("mute", False))
         i = exp.get("format", 0)
         self.fmt_idx = i if isinstance(i, int) and 0 <= i < len(FORMATS) else 0
-        self.extra_audio: Path | None = None
-        self.mus_at = self.mus_in = self.mus_out = self.mus_len = 0
-        self.music, self._music_path = None, None
+        self.tracks: list[dict] = []         # music: uid, path, at, in, out, len (ms)
+        self._music_players: dict = {}       # uid -> [VLC player, path] for the preview
+        self._track_uid = 0
         self.mix_idx = 0
         self._saved_sig = None               # edits already exported (so closing needs no warning)
+        self.draft = None                    # the latest unexported edit: path, state, sig
+        self._pending_state = None
+        self._export_sig = None
         self.img_layers: list[dict] = []     # image layers: path, at, dur (ms), x, y, size, opacity
         self._img_cache, self._thumb_cache = {}, {}
-        self.aud_vol = self.mus_vol = 100
+        self.aud_vol = 100
+        self._vol_sig = None                 # which tracks the per-track volume rows show
         self._orig_track = None
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.rate_idx = RATES.index(1.0)
@@ -3193,7 +3692,7 @@ class Player(QMainWindow):
         vol_row = QHBoxLayout()
         vol_row.setContentsMargins(8, 0, 8, 0)
         self.sliders = []
-        for title, attr in (("Clip volume", "aud_vol"), ("Music volume", "mus_vol")):
+        for title, attr in (("Clip volume", "aud_vol"),):
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(100)
@@ -3209,6 +3708,11 @@ class Player(QMainWindow):
             self.sliders.append(slider)
         vol_row.addStretch(1)
         bl.addLayout(vol_row)
+        self.track_vols = QWidget()                 # one volume slider per music track
+        self.vol_box = QVBoxLayout(self.track_vols)
+        self.vol_box.setContentsMargins(8, 0, 8, 0)
+        self.vol_box.setSpacing(2)
+        bl.addWidget(self.track_vols)
 
         clip_row = QHBoxLayout()
         clip_row.setContentsMargins(8, 0, 8, 0)
@@ -3403,15 +3907,28 @@ class Player(QMainWindow):
     def snapshot(self):
         if not self.current_path:
             return
-        folder = self.settings.library_dir / "Screenshots"
+        folder = self.settings.shots_dir
         try:
-            folder.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(parents=True, exist_ok=True)           # (re)make it if it went missing
         except OSError:
-            self.flash("Could not create the Screenshots folder")
-            return
+            folder = self.settings.library_dir / "Screenshots"   # unusable: fall back to the default
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.flash("Could not create a Screenshots folder")
+                return
+            self.settings.data.pop("shots_dir", None)
+            self.settings.save()
+            self.flash("Screenshot folder was unavailable - using the default one")
         stamp = fmt_time(self.timeline.pos).replace(":", "-")
         out = unique_path(folder / f"{self.current_path.stem}_{stamp}.png")
         ok = self.player.video_take_snapshot(0, str(out), 0, 0) == 0
+        if not ok:                                               # folder vanished meanwhile: make it and retry
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                ok = self.player.video_take_snapshot(0, str(out), 0, 0) == 0
+            except OSError:
+                pass
         if ok:
             Toast(self, "Screenshot saved", out.name, out, lambda: self.show_in_library(out))
         else:
@@ -3500,24 +4017,96 @@ class Player(QMainWindow):
             return None
         layers = tuple((str(l["path"]), l["at"], l["dur"], round(l["x"], 3), round(l["y"], 3),
                         round(l["size"], 3), round(l["opacity"], 3)) for l in self.img_layers)
-        music = (str(self.extra_audio), self.mus_at, self.mus_in, self.mus_out) if self.extra_audio else None
+        music = tuple((str(t["path"]), t["at"], t["in"], t["out"], t["vol"]) for t in self.tracks)
         trimmed = tl.start > 50 or tl.end < tl.duration - 50
-        if not (trimmed or layers or music or (self.aud_vol, self.mus_vol) != (100, 100)):
+        if not (trimmed or layers or music or self.aud_vol != 100):
             return None
-        return (tl.start, tl.end, layers, music, self.aud_vol, self.mus_vol)
+        return (tl.start, tl.end, layers, music, self.aud_vol)
 
-    def _confirm_discard(self, action: str) -> bool:
+    def _edit_state(self) -> dict:
+        tl = self.timeline
+        return {"start": tl.start, "end": tl.end, "pos": tl.pos,
+                "tracks": [dict(t) for t in self.tracks], "layers": [dict(l) for l in self.img_layers],
+                "aud_vol": self.aud_vol, "mix": self.mix_idx}
+
+    def _stash_draft(self):
+        """Keep the edit in progress as the Editing tab's entry (only the latest one is kept)."""
         sig = self._edit_sig()
-        if sig is None or sig == self._saved_sig:
+        if self.current_path and sig is not None and sig != self._saved_sig:
+            self.draft = {"path": self.current_path, "sig": sig, "state": self._edit_state()}
+
+    def resume_draft(self):
+        d, self.draft = self.draft, None
+        if not d or not d["path"].is_file():
+            return
+        self.load(d["path"])
+        self._pending_state = d["state"]
+        self._resume_ms = 0
+
+    def _apply_state(self, st: dict):
+        tl = self.timeline
+        end = min(tl.duration, st["end"]) if st["end"] > 0 else tl.duration
+        tl.setRange(max(0, min(st["start"], end - 200)), end)
+        self.tracks = [dict({"vol": 100}, **t) for t in st["tracks"]]
+        self._track_uid = max([self._track_uid] + [t["uid"] for t in self.tracks])
+        self.img_layers = [dict(l) for l in st["layers"]]
+        self.mix_idx = st["mix"]
+        self.sliders[0].setValue(st["aud_vol"])
+        self.lanes.sync()
+        self.img_lanes.refresh()
+        ms = self._clamp_ms(st["pos"])
+        self.player.set_time(ms)
+        tl.setPosition(ms)
+        self._last_pos = ms
+        self._saved_sig = None
+        self.flash("Picked your edit back up")
+
+    def _sync_track_vols(self):
+        """One volume slider per music track, listed under the lanes."""
+        sig = [(t["uid"], t["path"].name) for t in self.tracks]
+        if sig == self._vol_sig:
+            return
+        self._vol_sig = sig
+        while self.vol_box.count():
+            item = self.vol_box.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for t in self.tracks:
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            name = QLabel(t["path"].name)
+            name.setFixedWidth(200)
+            name.setToolTip(str(t["path"]))
+            name.setText(name.fontMetrics().elidedText(t["path"].name, Qt.TextElideMode.ElideMiddle, 196))
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 100)
+            slider.setValue(t["vol"])
+            slider.setFixedWidth(160)
+            slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            value = QLabel(f"{t['vol']}%")
+            value.setFixedWidth(46)
+            slider.valueChanged.connect(lambda v, t=t, l=value: (
+                t.__setitem__("vol", v), l.setText(f"{v}%"), self._apply_gains()))
+            for w_ in (name, slider, value):
+                lay.addWidget(w_)
+            lay.addStretch(1)
+            self.vol_box.addWidget(row)
+
+    def _confirm_quit(self) -> bool:
+        """Closing the app is the only time unexported edits are questioned."""
+        dirty = self.draft is not None
+        if self.in_editor():
+            sig = self._edit_sig()
+            dirty = dirty or (sig is not None and sig != self._saved_sig)
+        if not dirty:
             return True
         return ask(self, "Are you sure?",
-                   f"You have trim, music or image layer changes that haven't been exported. "
-                   f"If you {action} now, they will be lost.",
-                   [("Keep editing", "primary"), ("Discard and leave", "danger")]) == 1
+                   "You have edits that haven't been exported. If you close VibePlayer now, they will be lost.",
+                   [("Keep editing", "primary"), ("Close anyway", "danger")]) == 1
 
     def go_home(self):
-        if self.in_editor() and not self._confirm_discard("go back to the library"):
-            return
+        self._stash_draft()
         self._music_stop()
         if self.isFullScreen():
             self.toggle_fullscreen()
@@ -3553,11 +4142,15 @@ class Player(QMainWindow):
         self.seek_timer.stop()
         self._pending_seek = None
         self._restarting = False
+        if self.current_path and self.current_path != path:
+            self._stash_draft()                      # switching videos keeps the edit in the Editing tab
         self._remember_position()
         self.click_timer.stop()
         self.player.stop()
         self.current_path = path
-        self.extra_audio = None
+        self._pending_state = None
+        self.tracks = []
+        self.lanes.sel = -1
         self.img_layers = []
         self._saved_sig = None
         self.img_lanes.sel = -1
@@ -3591,7 +4184,7 @@ class Player(QMainWindow):
 
     # --------------------------------------------------------- Filmstrip
     def _start_thumbs(self, dur_ms: int, fast: bool = True):
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg or not self.current_path or dur_ms <= 0:
             return
         self._stop_thumbs()
@@ -3748,6 +4341,10 @@ class Player(QMainWindow):
             if not self._thumbs_requested:
                 self._thumbs_requested = True
                 self._start_thumbs(length)
+            if self._pending_state:
+                state, self._pending_state = self._pending_state, None
+                self._apply_state(state)
+                return
             if self._resume_ms:
                 ms, self._resume_ms = self._clamp_ms(self._resume_ms), 0
                 self.player.set_time(ms)
@@ -3847,17 +4444,44 @@ class Player(QMainWindow):
         self.settings.save()
 
     def add_audio(self) -> bool:
-        f, _ = QFileDialog.getOpenFileName(
-            self, "Add audio track", str(self.current_path.parent), AUDIO_FILTER)
-        if f:
-            self.extra_audio = Path(f)
-            self.mus_at, self.mus_in = self.timeline.start, 0
-            self.mus_len = 0
-            self.mus_out = max(1000, self.timeline.duration - self.timeline.start)
-            self.lanes.keys.pop("music", None)
-            self.flash(f"Audio added: {self.extra_audio.name}")
+        """Pick one or more music files; each becomes its own track on the timeline."""
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Add music", str(self.current_path.parent), AUDIO_FILTER)
+        for f in files:
+            self._track_uid += 1
+            self.tracks.append({"uid": self._track_uid, "path": Path(f), "at": self.timeline.start,
+                                "in": 0, "len": 0, "vol": 100,
+                                "out": max(1000, self.timeline.duration - self.timeline.start)})
+        if files:
+            self.lanes.sel = len(self.tracks) - 1
+            self.flash(f"Music added: {Path(files[0]).name}" if len(files) == 1
+                       else f"{len(files)} music tracks added")
             self.lanes.sync()
-        return bool(f)
+        return bool(files)
+
+    def change_audio(self, i: int):
+        if not 0 <= i < len(self.tracks):
+            return
+        f, _ = QFileDialog.getOpenFileName(
+            self, "Change music file", str(self.tracks[i]["path"].parent), AUDIO_FILTER)
+        if f:
+            t = self.tracks[i]
+            t["path"], t["in"], t["len"] = Path(f), 0, 0
+            t["out"] = max(1000, self.timeline.duration - t["at"])
+            self.lanes.sync()
+
+    def duplicate_audio(self, i: int):
+        if 0 <= i < len(self.tracks):
+            self._track_uid += 1
+            self.tracks.insert(i + 1, dict(self.tracks[i], uid=self._track_uid))
+            self.lanes.sel = i + 1
+            self.lanes.sync()
+
+    def remove_audio(self, i: int):
+        if 0 <= i < len(self.tracks):
+            del self.tracks[i]
+            self.lanes.sel = -1
+            self.lanes.sync()
 
     # ------------------------------------------------------------ Image layers
     def layer_pixmap(self, path: Path) -> QPixmap:
@@ -4104,8 +4728,8 @@ class Player(QMainWindow):
             ov.show()
 
     def _music_stop(self):
-        if self.music is not None:
-            self.music.stop()
+        for pl, _path in self._music_players.values():
+            pl.stop()
 
     def _gain(self, player, percent: int):
         """Set one player's loudness. A shared volume control would change both."""
@@ -4121,7 +4745,10 @@ class Player(QMainWindow):
 
     def _apply_gains(self):
         self._gain(self.player, self.aud_vol)
-        self._gain(self.music, self.mus_vol)
+        for t in self.tracks:
+            entry = self._music_players.get(t["uid"])
+            if entry:
+                self._gain(entry[0], t["vol"])
 
     def _audio_preview(self):
         if not self.in_editor() or not self.player.is_playing():
@@ -4136,27 +4763,36 @@ class Player(QMainWindow):
 
     def _music_sync(self):
         self._audio_preview()
-        if not self.extra_audio or not self.in_editor() or not self.player.is_playing():
-            if self.music is not None and self.music.is_playing():
-                self.music.set_pause(1)
+        live = {t["uid"] for t in self.tracks}
+        for uid in [u for u in self._music_players if u not in live]:     # track was removed
+            self._music_players.pop(uid)[0].stop()
+        if not self.tracks or not self.in_editor() or not self.player.is_playing():
+            for pl, _path in self._music_players.values():
+                if pl.is_playing():
+                    pl.set_pause(1)
             return
-        rel = self.player.get_time() - self.mus_at
-        if self.mus_vol == 0 or not 0 <= rel < self.mus_out - self.mus_in:
-            self._music_stop()
-            return
-        if self.music is None or self._music_path != self.extra_audio:
-            self._music_stop()
-            inst = self.player.get_instance()
-            self.music = inst.media_player_new()
-            self.music.set_media(inst.media_new(str(self.extra_audio)))
-            self._music_path = self.extra_audio
-            self._apply_gains()
-        target = int(self.mus_in + rel)
-        if not self.music.is_playing():
-            self.music.play()
-            self.music.set_time(target)
-        elif abs(self.music.get_time() - target) > 350:
-            self.music.set_time(target)
+        now = self.player.get_time()
+        for t in self.tracks:
+            rel = now - t["at"]
+            entry = self._music_players.get(t["uid"])
+            if t["vol"] == 0 or not 0 <= rel < t["out"] - t["in"]:
+                if entry:
+                    entry[0].stop()
+                continue
+            if entry is None or entry[1] != t["path"]:
+                if entry:
+                    entry[0].stop()
+                inst = self.player.get_instance()
+                pl = inst.media_player_new()
+                pl.set_media(inst.media_new(str(t["path"])))
+                entry = self._music_players[t["uid"]] = [pl, t["path"]]
+                self._apply_gains()
+            pl, target = entry[0], int(t["in"] + rel)
+            if not pl.is_playing():
+                pl.play()
+                pl.set_time(target)
+            elif abs(pl.get_time() - target) > 350:
+                pl.set_time(target)
 
     def _export_dialog(self) -> bool:
         d = QDialog(self)
@@ -4188,7 +4824,7 @@ class Player(QMainWindow):
         layer_info = QLabel()
         g.addWidget(QLabel("Image layers"), 8, 0)
         g.addWidget(layer_info, 8, 1)
-        remove = QPushButton("Remove added audio")
+        remove = QPushButton("Remove all added audio")
         remove.setObjectName("link")
         g.addWidget(remove, 9, 1)
 
@@ -4198,10 +4834,12 @@ class Player(QMainWindow):
             frame.setEnabled(codec not in ("mp3", "m4a", "wav"))
             for w in (sound, pick):
                 w.setEnabled(codec != "gif")
-            on = self.extra_audio is not None and codec != "gif"
+            on = bool(self.tracks) and codec != "gif"
             for w in (mix, remove):
                 w.setEnabled(on)
-            pick.setText(self.extra_audio.name if self.extra_audio else "Add audio file...")
+            n = len(self.tracks)
+            pick.setText("Add audio file..." if not n else
+                         self.tracks[0]["path"].name if n == 1 else f"{n} music tracks - add more...")
             if codec in ("mp3", "m4a", "wav"):
                 layer_info.setText("Not used in audio-only files")
             elif n_layers:
@@ -4209,7 +4847,8 @@ class Player(QMainWindow):
             else:
                 layer_info.setText("None - use \"Add image\" in the editor")
         def forget():
-            self.extra_audio = None
+            self.tracks = []
+            self.lanes.sel = -1
             sync()
         pick.clicked.connect(lambda: (self.add_audio(), sync()))
         remove.clicked.connect(forget)
@@ -4251,7 +4890,7 @@ class Player(QMainWindow):
         vw, vh = self.player.video_get_size(0)
         if vw > 0 and vh > 0:
             return vw, vh
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if ffmpeg:
             try:
                 flags = 0x08000000 if sys.platform.startswith("win") else 0
@@ -4270,26 +4909,26 @@ class Player(QMainWindow):
         kind, val = QUALITY[self.q_idx][1]
         frame = FRAMES[self.f_idx][1]
         audio_only = codec in ("mp3", "m4a", "wav")
-        extra = self.extra_audio if codec != "gif" else None
-        if extra is not None and not extra.is_file():
-            extra = None
         original = codec != "gif" and not self.mute_audio and self.player.audio_get_track_count() > 0
         args = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1"]
         if start_ms > 0:
             args += ["-ss", f"{start_ms / 1000:.3f}"]
         args += ["-i", str(src)]
-        delay = 0
-        if extra:
-            rel = self.mus_at - start_ms
-            seek = self.mus_in + max(0, -rel)
+        delays, vols = [], []                    # one entry per music input (ms, percent)
+        for t in ([] if codec == "gif" else self.tracks):
+            if not t["path"].is_file():
+                continue
+            rel = t["at"] - start_ms
+            seek = t["in"] + max(0, -rel)
             delay = max(0, rel)
-            play = min(self.mus_out - seek, int(duration_s * 1000) - delay)
-            if play > 0:
-                args += ["-ss", f"{seek / 1000:.3f}", "-t", f"{play / 1000:.3f}", "-i", str(extra)]
-            else:
-                extra = None                      # music lies outside the clip
+            play = min(t["out"] - seek, int(duration_s * 1000) - delay)
+            if play > 0:                          # otherwise the music lies outside the clip
+                args += ["-ss", f"{seek / 1000:.3f}", "-t", f"{play / 1000:.3f}", "-i", str(t["path"])]
+                delays.append(int(delay))
+                vols.append(t["vol"])
+        extra = bool(delays)
         layers = [] if audio_only else self._export_layers(start_ms, duration_s)
-        first_img = 2 if extra else 1
+        first_img = 1 + len(delays)
         for layer, _a, _b in layers:
             args += ["-loop", "1", "-t", f"{duration_s:.3f}", "-i", str(layer["path"])]
         args += ["-t", f"{duration_s:.3f}"]          # output length, after all inputs
@@ -4304,17 +4943,22 @@ class Player(QMainWindow):
 
         tracks = 0
         if extra:
-            music = f"[1:a:0]volume={self.mus_vol / 100},adelay={int(delay)}:all=1"
+            parts = [f"[{k + 1}:a:0]volume={vols[k] / 100},adelay={dl}:all=1[mu{k}]"
+                     for k, dl in enumerate(delays)]
+            if len(delays) > 1:                   # several tracks play together as one music bed
+                parts.append("".join(f"[mu{k}]" for k in range(len(delays)))
+                             + f"amix=inputs={len(delays)}:duration=longest:normalize=0[mus]")
+            mgraph, music = ";".join(parts), "[mus]" if len(delays) > 1 else "[mu0]"
             mode = self.mix_idx if original else 1
             if mode == 2 and audio_only:
                 mode = 0
             if mode == 0:
                 head, clip = (f"{chain}[o];", "[o]") if chain else ("", "[0:a:0]")
-                graph = f"{head}{music}[x];{clip}[x]amix=inputs=2:duration=first:normalize=0[a]"
+                graph = f"{head}{mgraph};{clip}{music}amix=inputs=2:duration=first:normalize=0[a]"
             elif mode == 1:
-                graph = f"{music},apad[a]"
+                graph = f"{mgraph};{music}apad[a]"
             else:
-                graph = f"{music}[a]" + (f";{chain}[o]" if chain else "")
+                graph = f"{mgraph};{music}anull[a]" + (f";{chain}[o]" if chain else "")
             args += ["-filter_complex", graph]
             if mode == 2:
                 args += ["-map", "[o]" if chain else "0:a?"]
@@ -4480,7 +5124,7 @@ class Player(QMainWindow):
     def start_export(self):
         if not self.current_path:
             return
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             QMessageBox.warning(
                 self, "FFmpeg not found",
@@ -4535,6 +5179,7 @@ class Player(QMainWindow):
 
         self.export_bar.setValue(0)
         self.export_src = src
+        self._export_sig = self._edit_sig()
         self.export_label.setText("Exporting...")
         self.export_row.show()
 
@@ -4584,7 +5229,9 @@ class Player(QMainWindow):
 
         self.settings.add_export(Path(out))
         if self.current_path == self.export_src:
-            self._saved_sig = self._edit_sig()
+            self._saved_sig = self._export_sig
+        if self.draft and self.draft["path"] == self.export_src and self.draft["sig"] == self._export_sig:
+            self.draft = None                        # that edit is exported now
         try:
             size = fmt_size(Path(out).stat().st_size)
         except OSError:
@@ -4662,7 +5309,7 @@ class Player(QMainWindow):
                 [("Keep exporting", ""), ("Quit", "danger")]) != 1:
             e.ignore()
             return
-        if self.export_proc is None and self.in_editor() and not self._confirm_discard("close VibePlayer"):
+        if self.export_proc is None and not self._confirm_quit():
             e.ignore()
             return
         self._remember_position()
@@ -4678,10 +5325,20 @@ class Player(QMainWindow):
         self.timer.stop()
         self.ov_timer.stop()
         self.overlay.close()
+        self.overlay.deleteLater()
+        for pl, _path in list(self._music_players.values()):      # preview music players
+            pl.stop()
+            pl.release()
+        self._music_players.clear()
+        for proc in self.findChildren(QProcess):                  # waveform / thumbnail ffmpeg jobs
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()
+                proc.waitForFinished(500)
         self.player.stop()
         self.player.release()
         self.instance.release()
         super().closeEvent(e)
+        QApplication.quit()
 
 
 def main():
@@ -4707,7 +5364,10 @@ def main():
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
         QTimer.singleShot(100, lambda: win.load(Path(sys.argv[1])))
 
-    sys.exit(app.exec())
+    code = app.exec()
+    # Leave for real: a leftover VLC or FFmpeg thread must not keep VibePlayer running
+    # (a running app locks its own folder, so it couldn't be moved or deleted).
+    os._exit(code)
 
 
 # ------------------------------------------------------------ embedded assets
