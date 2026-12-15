@@ -20,8 +20,9 @@ Built with Python, PyQt6, VLC and FFmpeg.
 - Drag the top bar to move the whole selection
 - Type exact start and end times
 - Play or loop the selected clip
-- Separate volume sliders for the clip's own sound and the music you add
-- Asks "Are you sure?" before you close the app or go back to the library with edits that haven't been exported
+- Add as many music tracks as you like: each gets its own lane with a waveform. Drag a track to move it, drag its edges to trim it, right-click to change, duplicate or remove it
+- A volume slider for the clip's own sound and a separate one for every music track
+- Leaving the editor never interrupts you: your latest unexported edit (trim, music, image layers, volumes) waits in the **Editing** tab, and one click picks it up exactly where you left off. VibePlayer only asks "Are you sure?" when you close the app with edits that haven't been exported
 
 ### Image layers
 Stack as many images (PNG, JPG, WebP, BMP) on top of your video as you like: logos, stickers, watermarks, captions made in another app.
@@ -41,18 +42,23 @@ Stack as many images (PNG, JPG, WebP, BMP) on top of your video as you like: log
 - MP4 (H.264 or H.265), MOV, MKV, WebM, GIF, MP3, M4A and WAV
 - Quality presets, including maximum 10 MB and 25 MB targets
 - Original, vertical 9:16 or square 1:1 frame
-- Mute the original sound, or add audio: mix it in, replace the original or keep it as a separate track
+- Mute the original sound, or add audio: mix it in, replace the original or keep it as a separate track. Several music tracks are played together as one
 - Image layers included automatically (the export dialog shows how many)
 - Progress bar with cancel, then copy the file or show it in its folder
 
 ### Library
 - "Your edits", "Recent" and "Folders" tabs with thumbnails and search
 - Create your own folders, color code them and drag clips into them
+- Rename the folders you made in "Your edits" (right-click the folder's name); your colors, order and clips follow the new name
+- Drag a video onto another one to change its position; your order is remembered per folder
 - Box-select or Ctrl+click several files to move, remove or delete them together
-- Screenshots tab, with a popup after each capture
-- Add video folders from your PC, grouped by folder
+- Edit screenshots right in VibePlayer: draw, add boxes and text, crop, rotate, undo, copy, then save over the original or as a copy (screenshots show a pencil icon on hover instead of play)
+- Screenshots tab, with a popup after each capture (right-click the popup for Open in folder). Choose where screenshots are saved with "Change folder"; if that folder goes missing, VibePlayer simply recreates it (or falls back to the default)
+- Add video folders from your PC, grouped by folder. Pick several at once (Ctrl+click or Shift+click) or drop several folders onto the window
 - Click a folder's name to collapse or expand it
+- Reorder folders by dragging a folder's heading onto another, or right-click it for Move up / down / to top / to bottom. Your order is remembered
 - Right-click a folder's name to open its location or delete it (asks twice, uses the Recycle Bin)
+- Your library and screenshots folders (in Videos\VibePlayer) are created automatically on first run
 - Remove videos from Recent to forget them without deleting the file (opening one again adds it back)
 - Delete to the Recycle Bin, with a confirmation
 - Drag and drop videos or folders onto the window
@@ -90,9 +96,8 @@ Press **H** or **F1** (or click "Shortcuts" in the top bar) to see every shortcu
 
 ## Install on Windows
 
-1. Install FFmpeg: `winget install Gyan.FFmpeg`
-2. Download this repository.
-3. Run `build_windows.bat`. It offers to install VLC and Python if they're missing, builds the app and adds a Desktop shortcut.
+1. Download this repository.
+2. Run `build_windows.bat`. It checks for VLC, Python and FFmpeg and installs whatever is missing through winget (`winget install Gyan.FFmpeg` and friends) in one go, in the same window with no restarts. Then it builds the app and adds a Desktop shortcut.
 
 > **Note:** once the build succeeds, the script deletes `vibeplayer.py`, `vibeplayer.ico` and itself, leaving only the `VibePlayer` folder and the shortcut. Keep a copy of the download if you want to rebuild later. If the build fails, nothing is deleted.
 
