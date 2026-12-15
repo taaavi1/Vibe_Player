@@ -303,13 +303,6 @@ FORMATS = [  # label, extension, codec
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"
 MIX_MODES = ["Mix with original sound", "Replace original sound", "Keep as a separate track"]
 AUDIO_FILTER = "Audio (*.mp3 *.m4a *.aac *.wav *.flac *.ogg *.opus);;All files (*)"
-SHORTCUTS = [
-    ("Space", "Play or pause"), ("Left or Right", "Back or forward 5 s"), (", or .", "Step one frame"),
-    ("0 - 9", "Jump to 0% - 90%"), ("I or O", "Set clip start or end"), ("L", "Loop the clip"),
-    ("E", "Export"), ("Up or Down, wheel", "Volume"), ("M", "Mute"), ("[ or ]", "Slower or faster"),
-    ("F, double-click", "Fullscreen"), ("Esc", "Leave fullscreen or editor"), ("S", "Screenshot"),
-    ("N or P", "Next or previous video"), ("Right-click video", "Tracks and more"), ("F2", "Rename selected clip"), ("Del", "Remove selected image layer"), ("H or F1", "This list"),
-]
 
 
 def ask(parent, title, text, buttons, pixmap=None) -> int:
@@ -491,6 +484,8 @@ def show_shortcuts(parent):
     bottom.addStretch(1)
     bottom.addWidget(done)
     g.addLayout(bottom, row + 2, 0, 1, 4)
+    for key in ("H", "F1"):                    # the same keys that opened the list close it
+        QShortcut(QKeySequence(key), d).activated.connect(d.accept)
     d.exec()
     refresh = getattr(parent.window(), "_refresh_key_hints", None)
     if refresh:
@@ -774,12 +769,6 @@ class Settings:
         s = str(path)
         if s not in self.data["exports"]:
             self.data["exports"].append(s)
-        self.save()
-
-    def forget_export(self, path: Path):
-        s = str(path)
-        self.data["exports"] = [e for e in self.data["exports"] if e != s]
-        self.data["recent"] = [e for e in self.data["recent"] if e != s]
         self.save()
 
     def list_library(self) -> list[Path]:
@@ -2154,6 +2143,7 @@ class AudioLanes(QWidget):
     def __init__(self, win):
         super().__init__()
         self.win, self.pics, self.keys, self.drag, self.sel = win, {}, {}, None, -1
+        self.lengths: dict = {}              # file -> length in ms, shared by every track using it
         self.setMouseTracking(True)
         self.refresh()
 
@@ -2181,8 +2171,16 @@ class AudioLanes(QWidget):
                 self.pics.pop(k, None)
                 if path:
                     self._render(k, path)
+        self._fill_lengths()
         self.refresh()
         w._sync_track_vols()
+
+    def _fill_lengths(self):
+        """Give every track its file's length (a second track of the same file starts without one)."""
+        for t in self.win.tracks:
+            length = self.lengths.get(str(t["path"]))
+            if length and not t["len"]:
+                t["len"] = t["out"] = length
 
     def _render(self, key, path):
         ffmpeg = find_ffmpeg()
@@ -2201,9 +2199,8 @@ class AudioLanes(QWidget):
             m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", log)
             if key != "video" and m:
                 length = int((int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) * 1000)
-                for t in self.win.tracks:
-                    if t["path"] == path and not t["len"]:
-                        t["len"] = t["out"] = length
+                self.lengths[key] = length
+                self._fill_lengths()
             self.update()
 
         proc.finished.connect(done)
