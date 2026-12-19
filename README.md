@@ -2,7 +2,7 @@
 
 A sleek dark video player and clip trimmer. Play it, trim it, layer images on it, share it.
 
-Built with Python, PyQt6, VLC and FFmpeg.
+Built with Python, PyQt6, VLC and FFmpeg. Everything runs locally on your PC: no account, no internet, nothing is uploaded.
 
 ## Features
 
@@ -47,7 +47,8 @@ Stack as many images (PNG, JPG, WebP, BMP) on top of your video as you like: log
 - Progress bar with cancel, then copy the file or show it in its folder
 
 ### Library
-- "Your edits", "Recent" and "Folders" tabs with thumbnails and search
+- "Your edits", "Editing", "Recent", "Folders" and "Screenshots" tabs with thumbnails and search
+- The **Editing** tab holds your latest unexported edit. Click it to continue where you left off, or use the x to discard it
 - Create your own folders, color code them and drag clips into them
 - Rename the folders you made in "Your edits" (right-click the folder's name); your colors, order and clips follow the new name
 - Drag a video onto another one to change its position; your order is remembered per folder
@@ -92,12 +93,12 @@ Press **H** or **F1** (or click "Shortcuts" in the top bar) to see every shortcu
 
 - [Python 3](https://www.python.org/downloads/)
 - [VLC](https://www.videolan.org/) (same bitness as Python)
-- [FFmpeg](https://ffmpeg.org/) on your PATH, for thumbnails and export
+- [FFmpeg](https://ffmpeg.org/), for thumbnails, waveforms and export (found on your PATH, or in the folder winget installs it to)
 
 ## Install on Windows
 
 1. Download this repository.
-2. Run `build_windows.bat`. It checks for VLC, Python and FFmpeg and installs whatever is missing through winget (`winget install Gyan.FFmpeg` and friends) in one go, in the same window with no restarts. Then it builds the app and adds a Desktop shortcut.
+2. Run `build_windows.bat`. It checks for VLC, Python and FFmpeg and installs whatever is missing through winget (for FFmpeg that is `winget install Gyan.FFmpeg`), all in one go in the same window, with no restarts. Then it builds the app and adds a Desktop shortcut. If VibePlayer is running, the script closes it first so the build can replace its files.
 
 > **Note:** once the build succeeds, the script deletes `vibeplayer.py`, `vibeplayer.ico` and itself, leaving only the `VibePlayer` folder and the shortcut. Keep a copy of the download if you want to rebuild later. If the build fails, nothing is deleted.
 
